@@ -225,30 +225,61 @@ DATABASE_URL = os.environ.get("DATABASE_URL")
 
 ULTIMO_ERRO_CONEXAO = ""  # guarda o motivo da última falha de conexão (só para diagnóstico na tela)
 
+class _ConexaoComLimpeza(psycopg2.extensions.connection):
+    """Conexão que, a cada gravação (commit), descarta o cache de leituras —
+    assim as telas nunca mostram dado velho depois de salvar/excluir algo."""
+    def commit(self):
+        super().commit()
+        try:
+            st.cache_data.clear()
+        except Exception:
+            pass
+
 def init_connection():
     global ULTIMO_ERRO_CONEXAO
     if not DATABASE_URL:
         ULTIMO_ERRO_CONEXAO = "A variável DATABASE_URL não está configurada neste app (Settings → Secrets)."
         return None
     try:
-        return psycopg2.connect(DATABASE_URL, cursor_factory=RealDictCursor)
+        return psycopg2.connect(DATABASE_URL, cursor_factory=RealDictCursor, connection_factory=_ConexaoComLimpeza)
     except Exception as e:
         ULTIMO_ERRO_CONEXAO = str(e).replace(DATABASE_URL, "***").strip()
         return None
 
+# ------------------------------------------------------------------
+# ECONOMIA DE COMPUTAÇÃO NO NEON
+# O Streamlit reexecuta o script inteiro a cada clique; antes, cada
+# reexecução abria várias conexões e refazia as mesmas consultas, mantendo
+# o banco acordado e gastando as horas de computação do plano gratuito.
+# Agora as LEITURAS repetidas ficam em cache por poucos minutos (e o cache é
+# limpo sozinho a cada gravação — ver _ConexaoComLimpeza). Se o banco falhar,
+# a função levanta erro e o Streamlit NÃO guarda o resultado vazio no cache.
+# ------------------------------------------------------------------
+TTL_CACHE_LEITURA = 180  # segundos
+
+@st.cache_data(ttl=TTL_CACHE_LEITURA, show_spinner=False)
+def _consulta_cacheada(sql, params=()):
+    conn = init_connection()
+    if not conn:
+        raise RuntimeError("Sem conexão com o banco.")
+    try:
+        cur = conn.cursor()
+        cur.execute(sql, params)
+        linhas = cur.fetchall()
+        cur.close()
+        return [
+            {k: (bytes(v) if isinstance(v, memoryview) else v) for k, v in dict(r).items()}
+            for r in linhas
+        ]
+    finally:
+        conn.close()
+
 def buscar_troca_oleo(placa):
     """Busca o KM da última troca de óleo registrada para a viatura (placa).
     Retorna 0 se a viatura ainda não tiver nenhum registro."""
-    conn = init_connection()
-    if not conn:
-        return 0
     try:
-        cur = conn.cursor()
-        cur.execute("SELECT ultima_troca_km FROM viaturas WHERE placa = %s;", (placa,))
-        registro = cur.fetchone()
-        cur.close()
-        conn.close()
-        return registro["ultima_troca_km"] if registro else 0
+        linhas = _consulta_cacheada("SELECT ultima_troca_km FROM viaturas WHERE placa = %s;", (placa,))
+        return linhas[0]["ultima_troca_km"] if linhas else 0
     except Exception:
         return 0
 
@@ -295,19 +326,11 @@ def criar_cautela(unidade, destinatario, data_cautela, prazo, prazo_indefinido, 
 def listar_cautelas_abertas(unidade):
     """Lista todas as cautelas 'Em Aberto' da unidade — aparecem em todos os
     relatórios até que o material seja entregue de volta."""
-    conn = init_connection()
-    if not conn:
-        return []
     try:
-        cur = conn.cursor()
-        cur.execute(
+        return _consulta_cacheada(
             "SELECT * FROM cautelas WHERE unidade = %s AND status = %s ORDER BY id DESC;",
             (unidade, "Em Aberto")
         )
-        registros = cur.fetchall()
-        cur.close()
-        conn.close()
-        return registros
     except Exception:
         return []
 
@@ -589,16 +612,8 @@ def salvar_ordem_operacao(dados, usuario):
         return None, str(e)
 
 def listar_ordens_operacao():
-    conn = init_connection()
-    if not conn:
-        return []
     try:
-        cur = conn.cursor()
-        cur.execute("SELECT * FROM ordens_operacao ORDER BY data_inicio DESC;")
-        registros = cur.fetchall()
-        cur.close()
-        conn.close()
-        return registros
+        return _consulta_cacheada("SELECT * FROM ordens_operacao ORDER BY data_inicio DESC;")
     except Exception:
         return []
 
@@ -1077,19 +1092,11 @@ def gerar_docx_fiscalizacao(dados):
 def listar_relatorios_em_andamento(unidade):
     """Lista todos os relatórios 'Em Andamento' de uma unidade — usado no painel
     'GU Serviço' no topo do formulário, já isolado por unidade operacional."""
-    conn = init_connection()
-    if not conn:
-        return []
     try:
-        cur = conn.cursor()
-        cur.execute(
+        return _consulta_cacheada(
             "SELECT * FROM relatorios_servico WHERE unidade = %s AND status = %s ORDER BY id DESC;",
             (unidade, "Em Andamento")
         )
-        registros = cur.fetchall()
-        cur.close()
-        conn.close()
-        return registros
     except Exception:
         return []
 
@@ -1097,20 +1104,12 @@ def buscar_relatorios(unidade, termo):
     """Busca relatórios (qualquer status) por Nº do relatório ou nome do
     comandante, restrito à unidade operacional atual. Usado para localizar
     relatórios já concluídos e conferir/editar."""
-    conn = init_connection()
-    if not conn:
-        return []
     try:
-        cur = conn.cursor()
         termo_like = f"%{termo}%"
-        cur.execute(
+        return _consulta_cacheada(
             "SELECT * FROM relatorios_servico WHERE unidade = %s AND (CAST(id AS TEXT) ILIKE %s OR comandante ILIKE %s) ORDER BY id DESC LIMIT 20;",
             (unidade, termo_like, termo_like)
         )
-        registros = cur.fetchall()
-        cur.close()
-        conn.close()
-        return registros
     except Exception:
         return []
 
@@ -1234,16 +1233,10 @@ def montar_dados_parciais(unidade, equipe, finalidade, comandante, motorista, da
 
 # Busca automática do próximo número sequencial para controle e busca
 proximo_numero = 1
-conn_controle = init_connection()
-if conn_controle:
-    try:
-        cur_c = conn_controle.cursor()
-        cur_c.execute("SELECT COALESCE(MAX(id), 0) + 1 as proximo FROM relatorios_servico;")
-        proximo_numero = cur_c.fetchone()['proximo']
-        cur_c.close()
-        conn_controle.close()
-    except:
-        proximo_numero = 1
+try:
+    proximo_numero = _consulta_cacheada("SELECT COALESCE(MAX(id), 0) + 1 as proximo FROM relatorios_servico;")[0]['proximo']
+except Exception:
+    proximo_numero = 1
 
 # Inicialização de travas de segurança
 if "relatorio_enviado" not in st.session_state:
@@ -1584,17 +1577,12 @@ with aba_ordens:
                 with st.expander("Ver Ordem de Serviço completa"):
                     st.write(montar_texto_ordem_servico(ordem))
                 with st.expander("📊 Ver Estatísticas desta Operação"):
-                    _conn_stats = init_connection()
-                    if _conn_stats:
+                    if True:
                         try:
-                            _cur_stats = _conn_stats.cursor()
-                            _cur_stats.execute(
-                                "SELECT * FROM relatorios_servico WHERE ordens_servico_citadas ILIKE %s;",
+                            _regs_stats = _consulta_cacheada(
+                                "SELECT pessoas_abordadas, km_final, km_inicial, autos_infracao, embarcacoes_abordadas FROM relatorios_servico WHERE ordens_servico_citadas ILIKE %s;",
                                 (f"%{ordem['numero']}%",)
                             )
-                            _regs_stats = _cur_stats.fetchall()
-                            _cur_stats.close()
-                            _conn_stats.close()
                             if _regs_stats:
                                 _total_abordagens = sum((r.get("pessoas_abordadas") or 0) for r in _regs_stats)
                                 _total_km = sum((r.get("km_final") or 0) - (r.get("km_inicial") or 0) for r in _regs_stats)
@@ -3072,16 +3060,17 @@ with aba_adm:
     
     if senha == "adm123":
         st.success("Acesso liberado!")
-        conn = init_connection()
-        
+        try:
+            _registros_adm = _consulta_cacheada("SELECT * FROM relatorios_servico ORDER BY id DESC;")
+            conn = True
+        except Exception:
+            _registros_adm = []
+            conn = None
+
         if conn:
             try:
-                cur = conn.cursor()
-                cur.execute("SELECT * FROM relatorios_servico ORDER BY id DESC;")
-                registros = cur.fetchall()
-                cur.close()
-                conn.close()
-                
+                registros = _registros_adm
+
                 if registros:
                     df = pd.DataFrame(registros)
                     df.columns = [c.lower() for c in df.columns]
